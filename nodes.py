@@ -100,7 +100,8 @@ class ConstrainResolution(io.ComfyNode):
                     max=MAX_RESOLUTION,
                     tooltip=(
                         "Minimum resolution in pixels for width and height. "
-                        "Neither output dimension will fall below this."
+                        "Neither output dimension will fall below this in "
+                        "'Prioritize Min Resolution' mode; Strict mode may go below it."
                     )
                 ),
                 io.Int.Input(
@@ -110,7 +111,8 @@ class ConstrainResolution(io.ComfyNode):
                     max=MAX_RESOLUTION,
                     tooltip=(
                         "Maximum resolution in pixels. Every image is rescaled so its longest side "
-                        "lands here, so images already in range are resized too. In "
+                        "lands here (or on the nearest lower multiple of 'multiple_of'), so images "
+                        "already in range are resized too. In "
                         "'Prioritize Min Resolution' mode the long side may exceed this on extreme "
                         "aspect ratios."
                     )
@@ -221,28 +223,33 @@ class ConstrainResolution(io.ComfyNode):
         already clamp in the UI; a hand-written or generated API workflow does
         not, and an unbounded max_res is what makes the pixel budget in
         ``calculate_optimal_dimensions`` meaningless.
+
+        An input wired from another node is passed as None at queue time, since
+        its value is not known yet. Rules that need it are skipped here and
+        enforced when ``execute`` calls this again with the real values.
         """
         for name, value in (("min_res", min_res), ("max_res", max_res)):
-            if not MIN_RESOLUTION <= value <= MAX_RESOLUTION:
+            if value is not None and not MIN_RESOLUTION <= value <= MAX_RESOLUTION:
                 return (
                     f"{name} must be between {MIN_RESOLUTION} and {MAX_RESOLUTION}, got {value}"
                 )
 
-        if not MIN_MULTIPLE_OF <= multiple_of <= MAX_MULTIPLE_OF:
+        if multiple_of is not None and not MIN_MULTIPLE_OF <= multiple_of <= MAX_MULTIPLE_OF:
             return (
                 f"multiple_of must be between {MIN_MULTIPLE_OF} and {MAX_MULTIPLE_OF}, "
                 f"got {multiple_of}"
             )
 
         valid_modes = [mode.value for mode in ConstraintMode]
-        if constraint_mode not in valid_modes:
+        if constraint_mode is not None and constraint_mode not in valid_modes:
             return f"constraint_mode must be one of {valid_modes}, got {constraint_mode!r}"
 
-        if max_res < min_res:
+        if None not in (min_res, max_res) and max_res < min_res:
             return f"max_res ({max_res}) must be greater than or equal to min_res ({min_res})"
 
         if (
             constraint_mode == ConstraintMode.MAX_RES_STRICT.value
+            and None not in (multiple_of, max_res)
             and multiple_of > max_res
         ):
             # Same failure calculate_optimal_dimensions raises at execution time;
@@ -263,12 +270,12 @@ class ConstrainResolution(io.ComfyNode):
         return round(width / height, 4)
 
     @staticmethod
-    def round_to_multiple(value: int, multiple: int) -> int:
+    def round_to_multiple(value: float, multiple: int) -> int:
         """Round a value to the nearest multiple, never dropping below one pixel"""
         if multiple < 1:
             raise ValueError(f"multiple_of must be at least 1, got {multiple}")
         if multiple == 1:
-            return max(1, value)
+            return max(1, round(value))
         return max(multiple, multiple * round(value / multiple))
 
     @staticmethod
@@ -290,62 +297,48 @@ class ConstrainResolution(io.ComfyNode):
         if height == 0 or width == 0:
             return 0, 0
 
-        aspect_ratio = width / height
+        # Largest multiple of multiple_of that fits inside max_res
+        max_allowed = (max_res // multiple_of) * multiple_of
+        if max_allowed == 0 and constraint_mode == ConstraintMode.MAX_RES_STRICT.value:
+            # No positive multiple of multiple_of fits inside max_res, so the
+            # request is unsatisfiable. Clamping anyway would return 0 and
+            # silently pass the image through untouched.
+            raise ValueError(
+                f"multiple_of ({multiple_of}) is larger than max_res ({max_res}), so no valid "
+                f"output size exists in '{ConstraintMode.MAX_RES_STRICT.value}' mode. "
+                f"Lower multiple_of or raise max_res."
+            )
 
-        # 1. Initial scaling to fit the longest side to max_res
-        if aspect_ratio >= 1:  # Landscape or square
-            new_width = max_res
-            new_height = new_width / aspect_ratio
-        else:  # Portrait
-            new_height = max_res
-            new_width = new_height * aspect_ratio
+        # 1. Scale the longest side to max_allowed rather than max_res. Scaling to
+        #    max_res and rounding afterwards moves the long side only, which either
+        #    overshoots max_res or crops more than needed.
+        source_long, source_short = max(width, height), min(width, height)
+        new_long = max_allowed or max_res
+        new_short = new_long * source_short / source_long
 
-        # 2. Apply constraint logic based on user's choice
-        if constraint_mode == ConstraintMode.MIN_RES.value:
-            # If a dimension is below min_res, scale the entire image up to meet it
-            scale_factor = 1.0
-            if new_width < min_res:
-                scale_factor = max(scale_factor, min_res / new_width)
-            if new_height < min_res:
-                scale_factor = max(scale_factor, min_res / new_height)
+        # 2. In min-res mode, scale the whole image up if the short side is below min_res
+        if constraint_mode == ConstraintMode.MIN_RES.value and new_short < min_res:
+            new_short = min_res
+            new_long = min_res * source_long / source_short
 
-            new_width *= scale_factor
-            new_height *= scale_factor
+        # 3. Round each side to a multiple that respects both limits
+        def snap(value: float) -> int:
+            snapped = ConstrainResolution.round_to_multiple(value, multiple_of)
+            if value <= max_res:
+                # Rounding alone must not push a side that fits past max_res
+                snapped = min(snapped, max_allowed)
+            if constraint_mode == ConstraintMode.MIN_RES.value and snapped < min_res:
+                # Nor below min_res, which wins in this mode
+                # (e.g. min_res=1100, multiple_of=256: 1024 -> 1280)
+                snapped = math.ceil(min_res / multiple_of) * multiple_of
+            return snapped
 
-        # If mode is "Prioritize Max Resolution (Strict)", we do nothing here.
-        # The initial scaling keeps us within max_res before rounding, but rounding
-        # can push a dimension above max_res — the clamp below handles that.
+        final_long, final_short = snap(new_long), snap(new_short)
+        final_width, final_height = (
+            (final_long, final_short) if width >= height else (final_short, final_long)
+        )
 
-        # 3. Round final dimensions to the nearest multiple
-        final_width = ConstrainResolution.round_to_multiple(int(new_width), multiple_of)
-        final_height = ConstrainResolution.round_to_multiple(int(new_height), multiple_of)
-
-        # Nearest-multiple rounding can drop a dimension back below min_res
-        # (e.g. min_res=1100, multiple_of=256 -> 1024). In min-res mode, bump
-        # such a dimension up to the next multiple so the guarantee holds.
-        if constraint_mode == ConstraintMode.MIN_RES.value:
-            if final_width < min_res:
-                final_width = math.ceil(min_res / multiple_of) * multiple_of
-            if final_height < min_res:
-                final_height = math.ceil(min_res / multiple_of) * multiple_of
-
-        # 4. In strict mode, rounding can exceed max_res (e.g. round_to_multiple(2160, 32) = 2176).
-        #    Clamp to the largest valid multiple of multiple_of that is <= max_res.
-        if constraint_mode == ConstraintMode.MAX_RES_STRICT.value:
-            max_allowed = (max_res // multiple_of) * multiple_of
-            if max_allowed == 0:
-                # No positive multiple of multiple_of fits inside max_res, so the
-                # request is unsatisfiable. Clamping anyway would return 0 and
-                # silently pass the image through untouched.
-                raise ValueError(
-                    f"multiple_of ({multiple_of}) is larger than max_res ({max_res}), so no valid "
-                    f"output size exists in '{ConstraintMode.MAX_RES_STRICT.value}' mode. "
-                    f"Lower multiple_of or raise max_res."
-                )
-            final_width = min(final_width, max_allowed)
-            final_height = min(final_height, max_allowed)
-
-        # 5. Refuse absurd allocations rather than letting the resize OOM the
+        # 4. Refuse absurd allocations rather than letting the resize OOM the
         #    process. Only reachable in min-res mode, which is the only mode
         #    without an upper bound.
         if constraint_mode == ConstraintMode.MIN_RES.value:
@@ -385,6 +378,11 @@ class ConstrainResolution(io.ComfyNode):
         Returns:
             Resized tensor in same format as input
         """
+        if image.shape[1:3] == (target_height, target_width):
+            # Resampling to the same size only costs time and, for lanczos,
+            # quality: ComfyUI's lanczos round-trips through 8-bit PIL images.
+            return image
+
         # ComfyUI images are [batch, height, width, channels];
         # resizing needs [batch, channels, height, width]
         image_permuted = image.permute(0, 3, 1, 2)
@@ -494,6 +492,11 @@ class ConstrainResolution(io.ComfyNode):
         crop_position
     ) -> io.NodeOutput:
         """Execute the node logic"""
+        # Values wired from other nodes were unknown at queue time; check them now.
+        valid = cls.validate_inputs(min_res, max_res, multiple_of, constraint_mode)
+        if valid is not True:
+            raise ValueError(valid)
+
         # Get original dimensions
         batch, height, width, channels = image.shape
 
@@ -522,7 +525,7 @@ class ConstrainResolution(io.ComfyNode):
         # size, not the blur.
         upscale_factor = max(target_width / width, target_height / height)
         if upscale_factor > UPSCALE_WARN_FACTOR:
-            if constraint_mode == ConstraintMode.MIN_RES.value:
+            if max(target_width, target_height) > max_res:
                 logger.warning(
                     "Upscaling by %.1fx to %dx%d to satisfy min_res on an extreme aspect ratio. "
                     "Use 'Prioritize Max Resolution (Strict)' to cap output size and avoid large upscales.",

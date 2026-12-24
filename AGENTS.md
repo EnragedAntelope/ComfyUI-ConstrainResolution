@@ -4,12 +4,12 @@ A ComfyUI node that resizes any image to fit your model's resolution rules: a mi
 
 ## Current state
 
-_Last verified: 2026-11-25_
+_Last verified: 2026-12-24_
 
-- **Status:** released v2.4.2 (`pyproject.toml`). Stable and feature-complete for what it sets out to do. Published to the Comfy Registry — `.github/workflows/publish_action.yml` fires on a `pyproject.toml` version change on `main`, so a functional change needs a version bump or it never ships.
+- **Status:** released v2.4.3 (`pyproject.toml`). Stable and feature-complete for what it sets out to do. Published to the Comfy Registry — `.github/workflows/publish_action.yml` fires on a `pyproject.toml` version change on `main`, so a functional change needs a version bump or it never ships.
 - **Works:** both constraint modes (Prioritize Min Resolution, Prioritize Max Resolution strict); divisibility by 2/8/16/32/64 enforced together with the min/max limits so reported width/height always match the output tensor; minimal smart cropping with a configurable crop position; all five resize methods; the full output set (resized image, original passthrough, width, height, final and original aspect ratios). `.github/workflows/test.yml` runs the pytest suite.
-- **In progress:** nothing. v2.4.2 crops the source to the target aspect ratio before the single resize, so the crop path never allocates an intermediate larger than the output (Strict mode stays a real memory cap on thin strips).
-- **Known gaps / next steps:** no batch-specific handling beyond what ComfyUI's own resizer provides; behaviour under extreme aspect ratios is covered by tests but has had little real-world exercise; the README screenshots track v2.3.1 and would need refreshing alongside any visible change.
+- **In progress:** nothing. v2.4.3 made linked (wired) limits work and stopped rounding from overshooting `max_res`.
+- **Known gaps / next steps:** no batch-specific handling beyond what ComfyUI's own resizer provides; behaviour under extreme aspect ratios is covered by tests but has had little real-world exercise; README screenshots were taken for v2.4.3 and need refreshing alongside any visible change.
 - **Deep docs:** none — `README.md` is the user-facing reference and `nodes.py` is the whole implementation.
 
 ## Architecture in 60 seconds
@@ -55,6 +55,8 @@ ruff check .
 - Single-file node — `nodes.py` is the entire feature. Keep it self-contained.
 - Zero pip dependencies for the pack itself. `requirements-ci.txt` exists only for CI (pytest/torch/numpy); never add runtime deps.
 - `validate_inputs` must NOT take `**kwargs`: ComfyUI then skips its own range and combo-option validation for *every* input on the node (`execution.py`, `validate_has_kwargs`). It also skips those checks for each input the function names explicitly, so anything listed in the signature must have its bounds re-asserted inside the function. `MIN_RESOLUTION`/`MAX_RESOLUTION`/`MIN_MULTIPLE_OF`/`MAX_MULTIPLE_OF` are shared by `define_schema()` and `validate_inputs()` so the widget and the queue-time check cannot drift.
+- `validate_inputs` receives `None` for every input wired from another node, so each rule must skip `None`. `execute()` calls it again with the real values; that second call is the only check linked values get.
+- The long side is scaled to the largest multiple of `multiple_of` inside `max_res`, never to `max_res` and rounded afterwards: that order overshoots the limit or crops more than needed.
 - The GitHub Actions pins are commit SHAs; the comment above each one records the version it corresponds to. Keep them on node24-native majors — GitHub warns on, and will eventually stop running, node20 actions. `Comfy-Org/publish-node-action` is pinned to the commit its `v1` *branch* points at — its `1.0.1` tag is older than that branch and still calls `comfy tracking disable`, which current comfy-cli does not have.
 - Crop happens on the source, before the one resize: never resize to an overshooting intermediate and crop after (it can be hundreds of times the output size).
 - Divisibility, min/max, and crop dimensions are enforced together — reported width/height always match the actual output tensor.
