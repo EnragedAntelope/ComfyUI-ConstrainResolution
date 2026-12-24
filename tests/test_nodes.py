@@ -114,6 +114,41 @@ class TestMinRes:
         assert min(w, h) >= 704
 
 
+class TestRoundingRespectsLimits:
+    def test_min_res_mode_does_not_overshoot_max_res_by_rounding(self):
+        """1080 rounded to 1088, past max_res, although 1072 satisfies every limit."""
+        assert calc(1000, 1000, 704, 1080, 16, MIN) == (1072, 1072)
+
+    def test_scaled_up_long_side_is_not_rounded_past_max_res(self):
+        # Short side forces a scale-up to 1080x704; 1088 would exceed 1087.
+        assert calc(1080, 704, 704, 1087, 64, MIN) == (1024, 704)
+
+    def test_strict_short_side_follows_the_clamped_long_side(self):
+        """Short side was derived from 1000, not the 768 the long side is clamped
+        to, giving 768x768 and cropping 30% of the image."""
+        assert calc(1000, 700, 256, 1000, 256, STRICT) == (768, 512)
+
+    def test_fraction_is_not_truncated_before_rounding(self):
+        # 1000 * 1013/1800 = 562.8, which used to be cut to 562.
+        assert calc(1800, 1013, 256, 1000, 1, STRICT) == (1000, 563)
+
+    @pytest.mark.parametrize("mode", [MIN, STRICT])
+    @pytest.mark.parametrize("multiple_of", [1, 2, 7, 16, 64, 256])
+    @pytest.mark.parametrize("limits", [(256, 1000), (704, 1080), (704, 1280), (1000, 1000), (100, 200)])
+    @pytest.mark.parametrize("size", [(1920, 1080), (1000, 1000), (832, 1216), (3000, 1000), (1, 9)])
+    def test_limits_hold_together(self, size, limits, multiple_of, mode):
+        (w, h), (min_res, max_res) = size, limits
+        if mode == STRICT and multiple_of > max_res:
+            pytest.skip("unsatisfiable, covered in TestDegenerateConfigs")
+        out = calc(w, h, min_res, max_res, multiple_of, mode)
+        assert out[0] % multiple_of == 0 and out[1] % multiple_of == 0
+        assert calc(h, w, min_res, max_res, multiple_of, mode) == out[::-1]
+        if mode == STRICT:
+            assert max(out) <= max_res
+        else:
+            assert min(out) >= min_res
+
+
 class TestRoundToMultiple:
     def test_exact_multiple(self):
         assert ConstrainResolution.round_to_multiple(2048, 32) == 2048
@@ -185,6 +220,12 @@ class TestResizeMethods:
         assert out.max() <= 1.0
 
 
+    def test_same_size_is_returned_untouched(self):
+        """ComfyUI's lanczos goes through 8-bit images, so a same-size pass loses data."""
+        image = torch.rand(1, 64, 96, 3)
+        assert ConstrainResolution.resize_image(image, 96, 64, "lanczos") is image
+
+
 class TestCropImage:
     @pytest.mark.parametrize("position", ["center", "top", "bottom", "left", "right"])
     def test_crop_positions_yield_exact_dims(self, position):
@@ -224,6 +265,26 @@ class TestExecuteGuards:
         with caplog.at_level("WARNING"):
             run_node(image, constraint_mode=STRICT)
         assert any("Upscaling by" in r.message for r in caplog.records)
+
+
+    def test_min_mode_upscale_within_max_res_does_not_blame_aspect_ratio(self, caplog):
+        """A small square is upscaled by max_res, not by an extreme ratio, and
+        switching to strict mode as the message advised would change nothing."""
+        with caplog.at_level("WARNING"):
+            run_node(torch.rand(1, 100, 100, 3), constraint_mode=MIN)
+        messages = [r.message for r in caplog.records]
+        assert any("Upscaling by" in m for m in messages)
+        assert not any("aspect ratio" in m for m in messages)
+
+    @pytest.mark.parametrize("overrides, message", [
+        ({"min_res": 1280, "max_res": 704}, "greater than or equal"),
+        ({"max_res": MAX_RESOLUTION + 1}, "must be between"),
+        ({"multiple_of": 0}, "must be between"),
+    ])
+    def test_execute_enforces_rules_for_linked_values(self, overrides, message):
+        """Linked values skip queue-time validation, so execute() has to check them."""
+        with pytest.raises(ValueError, match=message):
+            run_node(torch.rand(1, 100, 100, 3), **overrides)
 
 
 class TestUpscaleBudget:
@@ -383,6 +444,18 @@ class TestValidateInputs:
 
     def test_accepts_valid_inputs(self):
         assert ConstrainResolution.validate_inputs(704, 1280, 2, MIN) is True
+
+    @pytest.mark.parametrize("mode", [MIN, STRICT, None])
+    @pytest.mark.parametrize("linked", range(3))
+    def test_linked_inputs_are_accepted(self, linked, mode):
+        """ComfyUI passes None for an input wired from another node. Comparing it
+        raised TypeError, so no workflow with a linked limit could be queued."""
+        args = [704, 1280, 16]
+        args[linked] = None
+        assert ConstrainResolution.validate_inputs(*args, mode) is True
+
+    def test_literal_values_are_still_checked_next_to_a_linked_one(self):
+        assert isinstance(ConstrainResolution.validate_inputs(None, MAX_RESOLUTION + 1, 2, MIN), str)
 
     def test_rejects_max_below_min(self):
         assert isinstance(ConstrainResolution.validate_inputs(1280, 704, 2, MIN), str)
