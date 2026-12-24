@@ -9,7 +9,7 @@ _Last verified: 2026-12-24_
 - **Status:** released v2.4.3 (`pyproject.toml`). Stable and feature-complete for what it sets out to do. Published to the Comfy Registry — `.github/workflows/publish_action.yml` fires on a `pyproject.toml` version change on `main`, so a functional change needs a version bump or it never ships.
 - **Works:** both constraint modes (Prioritize Min Resolution, Prioritize Max Resolution strict); divisibility by 2/8/16/32/64 enforced together with the min/max limits so reported width/height always match the output tensor; minimal smart cropping with a configurable crop position; all five resize methods; the full output set (resized image, original passthrough, width, height, final and original aspect ratios). `.github/workflows/test.yml` runs the pytest suite.
 - **In progress:** nothing. v2.4.3 made linked (wired) limits work and stopped rounding from overshooting `max_res`.
-- **Known gaps / next steps:** no batch-specific handling beyond what ComfyUI's own resizer provides; behaviour under extreme aspect ratios is covered by tests but has had little real-world exercise; the README screenshots track v2.3.1 and would need refreshing alongside any visible change.
+- **Known gaps / next steps:** no batch-specific handling beyond what ComfyUI's own resizer provides; behaviour under extreme aspect ratios is covered by tests but has had little real-world exercise; README screenshots were taken for v2.4.3 and need refreshing alongside any visible change.
 - **Deep docs:** none — `README.md` is the user-facing reference and `nodes.py` is the whole implementation.
 
 ## Architecture in 60 seconds
